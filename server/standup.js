@@ -7,6 +7,28 @@ var path = require('path');
 var db = require('./db');
 var utils = require('./utils');
 var config = require('../config');
+var pendingStageActions = [];
+
+function serializeStageAction(action) {
+	return function () {
+		var args = Array.prototype.slice.call(arguments);
+		var callback = args.pop();
+		args.push(function (err, result) {
+			try {
+				callback(err, result);
+			} finally {
+				pendingStageActions.shift();
+				if (pendingStageActions.length) {
+					pendingStageActions[0]();
+				}
+			}
+		});
+		pendingStageActions.push(function () { action.apply(null, args); });
+		if (pendingStageActions.length === 1) {
+			pendingStageActions[0]();
+		}
+	};
+}
 
 exports.init = function (callback) {
 	db.needsReinit(function (err, needsReinit) {
@@ -15,17 +37,20 @@ exports.init = function (callback) {
 		}
 
 		if (needsReinit) {
-			db.reinit(function (err) {
+			db.getStage(function (err, stage) {
 				if (err) {
 					return callback(err);
 				}
 
-				return reset(function (err) {
+				var finishedTimeline = stage && stage.current === -1 ? stage.timeline : null;
+				db.reinit(function (err) {
 					if (err) {
 						return callback(err);
 					}
 
-					return callback(null, true);
+					return reset(finishedTimeline, function (err) {
+						return err ? callback(err) : callback(null, true);
+					});
 				});
 			});
 		} else {
@@ -34,7 +59,7 @@ exports.init = function (callback) {
 	});
 };
 
-function reset(c) {
+function reset(timeline, c) {
 	var order = utils.clone(config.users)
 		.sort(function (a, b) {
 			return a.name.localeCompare(b.name);
@@ -50,10 +75,31 @@ function reset(c) {
 		name: 'Endgame'
 	});
 
-	return db.setStage(-1, order, c);
+	return db.setStage(-1, order, null, timeline, c);
 }
 
-exports.start = function (callback) {
+function recordTurn(timeline, presenter, now) {
+	// startTime on a speaker includes earlier speaking time; the timeline uses wall-clock turn boundaries.
+	timeline = timeline || { turns: [] };
+	timeline.turns.push({
+		name: presenter.name,
+		githubId: presenter.githubId || null,
+		startTime: now,
+		priorTime: now - presenter.startTime
+	});
+	return timeline;
+}
+
+function moveToSpeaker(stage, next, callback) {
+	var now = Date.now();
+	stage.order[stage.current].stopTime = now;
+	var presenter = stage.order[next];
+	presenter.startTime = presenter.stopTime ? now - (presenter.stopTime - presenter.startTime) : now;
+	var timeline = Number.isFinite(stage.meetingStartTime) ? recordTurn(stage.timeline, presenter, now) : null;
+	return db.setStage(next, stage.order, stage.meetingStartTime, timeline, callback);
+}
+
+exports.start = serializeStageAction(function (callback) {
 	db.isRunning(function (err, isRunning) {
 		if (err) {
 			return callback(err);
@@ -100,32 +146,15 @@ exports.start = function (callback) {
 			});
 			stage.order.push(endgameSlot);
 
-			var presenter = stage.order[0];
-			presenter.startTime = new Date().getTime();
+			var meetingStartTime = Date.now();
+			stage.order[0].startTime = meetingStartTime;
 
-			return db.setStage(0, stage.order, callback);
+			return db.setStage(0, stage.order, meetingStartTime, recordTurn(null, stage.order[0], meetingStartTime), callback);
 		});
 	});
-}
+});
 
-exports.previous = function (callback) {
-	function gotoPrevious(stage, c) {
-
-		// Always set the current time as "stop" time for the current presenter before moving on
-		stage.order[stage.current].stopTime = new Date().getTime();
-
-		var previous = stage.current - 1;
-		var presenter = stage.order[previous];
-
-		// Set a new startTime based on the real spoken time so far
-		if (presenter.stopTime) {
-			var now = new Date().getTime();
-			presenter.startTime = now - (presenter.stopTime - presenter.startTime);
-		}
-
-		return db.setStage(previous, stage.order, c);
-	}
-
+exports.previous = serializeStageAction(function (callback) {
 	db.isRunning(function (err, isRunning) {
 		if (err) {
 			return callback(err);
@@ -143,34 +172,15 @@ exports.previous = function (callback) {
 			if (stage && stage.current - 1 >= 0) {
 
 				// Previous
-				return gotoPrevious(stage, callback);
+				return moveToSpeaker(stage, stage.current - 1, callback);
 			}
 
 			return callback(new Error("Already at the end"));
 		});
 	});
-}
+});
 
-exports.next = function (callback) {
-	function gotoNext(stage, c) {
-
-		// Always set the current time as "stop" time for the current presenter before moving on
-		stage.order[stage.current].stopTime = new Date().getTime();
-
-		var next = stage.current + 1;
-		var presenter = stage.order[next];
-
-		// Set a new startTime based on the real spoken time so far or just use now if not spoken yet
-		var now = new Date().getTime();
-		if (presenter.stopTime) {
-			presenter.startTime = now - (presenter.stopTime - presenter.startTime);
-		} else {
-			presenter.startTime = now;
-		}
-
-		return db.setStage(next, stage.order, c);
-	}
-
+exports.next = serializeStageAction(function (callback) {
 	db.isRunning(function (err, isRunning) {
 		if (err) {
 			return callback(err);
@@ -195,74 +205,51 @@ exports.next = function (callback) {
 					}
 
 					// Next
-					return gotoNext(stage, callback);
+					return moveToSpeaker(stage, stage.current + 1, callback);
 				});
 			}
 
 			return callback(new Error("Already at the end"));
 		});
 	});
-}
+});
 
-exports.stop = function (callback) {
+exports.stop = serializeStageAction(function (callback) {
 	db.getStage(function (err, stage) {
 		if (err) {
 			return callback(err);
 		}
 
-		// Statistics (only if speaker did not get skipped by checking for 5 seconds talk time)
+		if (!stage || stage.current < 0) {
+			return callback(new Error("Cannot stop a not running standup"));
+		}
+
 		var current = stage.order[stage.current];
-		var talked = new Date().getTime() - current.startTime;
+		var endTime = Date.now();
+		var talked = endTime - current.startTime;
+		var timeline = {
+			turns: stage.timeline ? stage.timeline.turns : [],
+			startTime: stage.meetingStartTime,
+			endTime: endTime
+		};
+		function finish(err) {
+			if (err) {
+				return callback(err);
+			}
+			return reset(timeline, function (err) {
+				return err ? callback(err) : callback(null, true);
+			});
+		}
+
+		// Statistics (only if speaker did not get skipped by checking for 5 seconds talk time)
 		if (talked > 5000) {
-			db.addStatistics(current, talked, function (err) {
-				if (err) {
-					return callback(err);
-				}
-
-				// Stop
-				return reset(function (err) {
-					if (err) {
-						return callback(err);
-					}
-
-					return callback(null, true);
-				});
-
-			});
-		} else {
-
-			// Stop
-			return reset(function (err) {
-				if (err) {
-					return callback(err);
-				}
-
-				return callback(null, true);
-			});
+			return db.addStatistics(current, talked, finish);
 		}
+		return finish();
 	});
-}
+});
 
-exports.goto = function (idx, callback) {
-	function goto(stage, idx, c) {
-
-		// Always set the current time as "stop" time for the current presenter before moving on
-		stage.order[stage.current].stopTime = new Date().getTime();
-
-		var next = Math.max(0, Math.min(idx, stage.order.length - 1));
-		var presenter = stage.order[next];
-
-		// Set a new startTime based on the real spoken time so far or just use now if not spoken yet
-		var now = new Date().getTime();
-		if (presenter.stopTime) {
-			presenter.startTime = now - (presenter.stopTime - presenter.startTime);
-		} else {
-			presenter.startTime = now;
-		}
-
-		return db.setStage(next, stage.order, c);
-	}
-
+exports.goto = serializeStageAction(function (idx, callback) {
 	db.isRunning(function (err, isRunning) {
 		if (err) {
 			return callback(err);
@@ -277,7 +264,8 @@ exports.goto = function (idx, callback) {
 				return callback(err);
 			}
 
-			if (stage && stage.current !== idx) {
+			var next = Math.max(0, Math.min(idx, stage.order.length - 1));
+			if (stage.current !== next) {
 
 				var current = stage.order[stage.current];
 				var talked = new Date().getTime() - current.startTime;
@@ -287,16 +275,16 @@ exports.goto = function (idx, callback) {
 					}
 
 					// Next
-					return goto(stage, idx, callback);
+					return moveToSpeaker(stage, next, callback);
 				});
 			}
 
 			return callback(new Error("Already at the end"));
 		});
 	});
-}
+});
 
-exports.toggleDiscussionSlot = function (idx, callback) {
+exports.toggleDiscussionSlot = serializeStageAction(function (idx, callback) {
 	function toggleDiscussionSlot(stage, idx, c) {
 
 		idx = Math.max(0, Math.min(idx, stage.order.length - 1));
@@ -306,7 +294,7 @@ exports.toggleDiscussionSlot = function (idx, callback) {
 			stage.order[idx].discussionSlot = true;
 		}
 
-		return db.setStage(-1, stage.order, c);
+		return db.setStage(-1, stage.order, null, stage.timeline, c);
 	}
 
 	db.isRunning(function (err, isRunning) {
@@ -331,4 +319,4 @@ exports.toggleDiscussionSlot = function (idx, callback) {
 			return callback(new Error("Already at the end"));
 		});
 	});
-}
+});

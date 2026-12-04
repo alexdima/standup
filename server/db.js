@@ -73,7 +73,7 @@ exports.getStage = function (callback) {
 };
 
 // Set stage
-exports.setStage = function (current, order, callback) {
+exports.setStage = function (current, order, meetingStartTime, timeline, callback) {
 
 	// If stage is reset, make sure to clean up speaker times
 	if (current === -1) {
@@ -85,7 +85,9 @@ exports.setStage = function (current, order, callback) {
 
 	return db.set('stage', {
 		current: current,
-		order: order
+		order: order,
+		meetingStartTime: meetingStartTime,
+		timeline: timeline
 	}, callback);
 };
 

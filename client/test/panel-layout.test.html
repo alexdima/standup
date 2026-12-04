@@ -9,14 +9,18 @@
 	<script>
 		var fixture = document.createElement('iframe');
 		fixture.style.cssText = 'position: fixed; left: -10000px; top: -10000px; border: 0; visibility: hidden';
-		fixture.srcdoc = '<!doctype html><link rel="stylesheet" href="../style.css">' +
+		fixture.srcdoc = '<!doctype html><link rel="stylesheet" href="../lib/codicons/codicon.css"><link rel="stylesheet" href="../style.css">' +
 			'<header class="titlebar floating-surface"><div class="titlebar-left"><span class="titlebar-title">' +
 			'Monday, 23rd November 2026</span></div><div class="titlebar-right">' +
-			'<button class="action-item" aria-label="Edit"></button><button class="action-item" aria-label="Appearance"></button></div></header>' +
+			'<button class="action-item" aria-label="Edit"></button><button class="action-item" aria-label="Appearance"><span class="codicon codicon-settings-gear"></span></button></div></header>' +
 			'<main class="panel floating-surface"><div class="toolbar"><div class="toolbar-controls"><button class="monaco-button">Start</button>' +
 			'<div class="actions"><button class="action-item" aria-label="Previous"></button>' +
 			'<button class="action-item" aria-label="Next"></button><button class="action-item" aria-label="Stop"></button></div>' +
-			'</div><span class="blobby"><img id="blobby" src="../blobby/setup.png" width="28" height="28" alt=""></span></div><div id="stage"></div></main>' +
+			'</div><div class="meeting-progress" id="meeting-progress">' +
+			'<div class="meeting-timeline" id="meeting-timeline"></div>' +
+			'<span class="blobby" id="meeting-progress-value"><img id="blobby" src="../blobby/setup.png" width="28" height="28" alt=""></span>' +
+			'</div><span class="meeting-finish codicon codicon-flag" role="img" aria-label="Finish line"></span>' +
+			'</div><div id="stage"></div></main>' +
 			'<footer class="image-footer floating-surface"><span class="image-credit">' +
 			'Fiddlehead fern (Photo credit / Image provider)</span><a class="image-source" href="https://www.bing.com/">Source</a></footer>' +
 			'<script src="../lib/jquery/jquery-1.11.0.min.js"><\/script>' +
@@ -28,7 +32,7 @@
 			fixture.onload = async function () {
 				try {
 					var doc = fixture.contentDocument;
-					if (!doc.querySelector('link').sheet) {
+					if (!doc.querySelector('link[href="../style.css"]').sheet) {
 						throw new Error('Failed to load the application stylesheet');
 					}
 
@@ -60,6 +64,8 @@
 						var panelRect = panel.getBoundingClientRect();
 						var toolbarRect = toolbar.getBoundingClientRect();
 						var blobbyRect = toolbar.querySelector('.blobby').getBoundingClientRect();
+						var flagRect = toolbar.querySelector('.meeting-finish').getBoundingClientRect();
+						var gearRect = header.querySelector('.codicon-settings-gear').getBoundingClientRect();
 						var stageRect = stage.getBoundingClientRect();
 						var headerRect = header.getBoundingClientRect();
 						var footerRect = footer.getBoundingClientRect();
@@ -85,7 +91,18 @@
 						}
 						if (blobbyRect.left < toolbarRect.left || blobbyRect.right > toolbarRect.right ||
 							Math.abs(toolbarRect.top + (toolbarRect.height - 1) / 2 - (blobbyRect.top + blobbyRect.height / 2)) > 0.5) {
-							throw new Error('Blobby must stay at the right of the toolbar: ' + JSON.stringify(scenario));
+							throw new Error('Blobby must start inside the toolbar, vertically centered: ' + JSON.stringify(scenario));
+						}
+						if (Math.abs((flagRect.left + flagRect.right) / 2 - (gearRect.left + gearRect.right) / 2) > 0.5) {
+							throw new Error('The finish flag must align with the gear: ' + JSON.stringify(scenario));
+						}
+						if (scenario.width >= 800) {
+							var startRect = toolbar.querySelector('.monaco-button').getBoundingClientRect();
+							var leftInset = startRect.left - toolbarRect.left;
+							if (Math.abs(startRect.top - toolbarRect.top - leftInset) > 0.5 ||
+								Math.abs(toolbarRect.bottom - 1 - startRect.bottom - leftInset) > 0.5) {
+								throw new Error('Start must have even left, top, and bottom insets');
+							}
 						}
 						Array.from(toolbar.querySelectorAll('button')).forEach(function (button) {
 							var buttonRect = button.getBoundingClientRect();
@@ -158,6 +175,9 @@
 					}
 
 					var blobby = toolbar.querySelector('.blobby');
+					var progress = doc.getElementById('meeting-progress');
+					var finish = toolbar.querySelector('.meeting-finish');
+					await doc.fonts.ready;
 					var image = blobby.querySelector('img');
 					var poses = ['speaking', 'setup', 'demo', 'warning', 'overtime', 'endgame'];
 					var layouts = [
@@ -177,13 +197,26 @@
 						await new Promise(function (resolve) {
 							requestAnimationFrame(function () { requestAnimationFrame(resolve); });
 						});
-						var slotBounds = blobby.getBoundingClientRect();
 						var toolbarBounds = toolbar.getBoundingClientRect();
 						var badgeBounds = stage.querySelector('.badge').getBoundingClientRect();
-						if (Math.abs(slotBounds.right - badgeBounds.right) > 0.5) {
-							throw new Error('Blobby must align with the timer edge: ' +
-								JSON.stringify({ layout: layout, difference: slotBounds.right - badgeBounds.right }));
+						var trackBounds = progress.getBoundingClientRect();
+						progress.style.setProperty('--meeting-progress', '0');
+						var slotBounds = blobby.getBoundingClientRect();
+						progress.style.setProperty('--meeting-progress', '0.5');
+						var halfwayBounds = blobby.getBoundingClientRect();
+						progress.style.setProperty('--meeting-progress', '1');
+						var endBounds = blobby.getBoundingClientRect();
+						var flagBounds = finish.getBoundingClientRect();
+						if (Math.abs(slotBounds.left - trackBounds.left) > 0.5 ||
+							Math.abs(halfwayBounds.left - (slotBounds.left + endBounds.left) / 2) > 0.5 ||
+							halfwayBounds.left <= slotBounds.left || endBounds.left <= halfwayBounds.left ||
+							endBounds.right > badgeBounds.right || badgeBounds.right - endBounds.right > flagBounds.width) {
+							throw new Error('Blobby must travel the full track, leaving room for the finish flag near the timer edge: ' + JSON.stringify(layout));
 						}
+						if (flagBounds.height < 18 || flagBounds.left < endBounds.right || flagBounds.right > toolbarBounds.right) {
+							throw new Error('The finish flag must fit beyond the track without overlapping Blobby: ' + JSON.stringify(layout));
+						}
+						progress.style.setProperty('--meeting-progress', '0');
 						if ((stage.scrollHeight > stage.clientHeight) !== layout.scrolls) {
 							throw new Error('Unexpected scrolling in Blobby alignment test: ' + JSON.stringify(layout));
 						}
