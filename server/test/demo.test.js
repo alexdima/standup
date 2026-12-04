@@ -42,7 +42,7 @@ test('checked participants stay marked during play and reset on stop', async fun
 	var dbPath = path.join(directory, 'db.json');
 	var originalUsers = config.users;
 	config.users = [
-		{ name: 'First Demo' },
+		{ name: 'First Demo', githubId: 456 },
 		{ name: 'Status Only' },
 		{ name: 'Second Demo' }
 	];
@@ -62,6 +62,7 @@ test('checked participants stay marked during play and reset on stop', async fun
 	await call(standup.toggleDiscussionSlot, names.indexOf('Status Only'));
 	await call(standup.toggleDiscussionSlot, names.indexOf('Status Only'));
 	await call(standup.toggleDiscussionSlot, names.indexOf('Second Demo'));
+	var beforeStart = Date.now();
 	await call(standup.start);
 
 	// Verify the saved stage survives a database reload.
@@ -69,6 +70,10 @@ test('checked participants stay marked during play and reset on stop', async fun
 	stage = await call(db.getStage);
 	assert.strictEqual(stage.current, 0);
 	assert.strictEqual(stage.order[0].name, 'Team Leads');
+	var meetingStartTime = stage.meetingStartTime;
+	assert.ok(meetingStartTime >= beforeStart && meetingStartTime <= Date.now());
+	assert.strictEqual(meetingStartTime, stage.order[0].startTime);
+	assert.deepStrictEqual(stage.timeline.turns, [{ name: 'Team Leads', githubId: null, startTime: meetingStartTime, priorTime: 0 }]);
 	assert.strictEqual(stage.order[stage.order.length - 1].name, 'Endgame');
 	assert.deepStrictEqual(stage.order.slice(1, 3).map(function (actor) {
 		return actor.name;
@@ -79,17 +84,63 @@ test('checked participants stay marked during play and reset on stop', async fun
 	assert.ok(!stage.order[3].discussionSlot);
 
 	await call(standup.goto, 1);
+	assert.strictEqual((await call(db.getStage)).meetingStartTime, meetingStartTime);
 	await call(standup.next);
 	stage = await call(db.getStage);
+	assert.strictEqual(stage.meetingStartTime, meetingStartTime);
 	assert.ok(stage.order[1].discussionSlot);
 	assert.ok(stage.order[2].discussionSlot);
+	var firstDemo = stage.order[1].name;
+	var secondDemo = stage.order[2].name;
+	await call(standup.previous);
+	stage = await call(db.getStage);
+	assert.strictEqual(stage.meetingStartTime, meetingStartTime);
+	assert.deepStrictEqual(stage.timeline.turns.map(function (turn) { return turn.name; }), [
+		'Team Leads', firstDemo, secondDemo, firstDemo
+	]);
+	assert.strictEqual(stage.timeline.turns[3].priorTime, stage.timeline.turns[2].startTime - stage.timeline.turns[1].startTime);
 
 	await call(standup.stop);
 	stage = await call(db.getStage);
 	assert.strictEqual(stage.current, -1);
+	assert.strictEqual(stage.meetingStartTime, null);
+	assert.strictEqual(stage.timeline.startTime, meetingStartTime);
+	assert.ok(stage.timeline.endTime >= stage.timeline.turns[3].startTime);
+	assert.strictEqual(stage.timeline.turns.find(function (turn) { return turn.name === 'First Demo'; }).githubId, 456);
 	assert.ok(stage.order.every(function (actor) {
 		return !actor.discussionSlot;
 	}));
+	var finished = stage.timeline;
+	var saved = JSON.parse(fs.readFileSync(dbPath, 'utf8'));
+	saved.reinit.configMtime = 0;
+	fs.writeFileSync(dbPath, JSON.stringify(saved));
+	config.users = config.users.filter(function (actor) { return actor.name !== 'First Demo'; });
+	config.users.push({ name: 'New Participant' });
+	await startDb(dbPath);
+	assert.strictEqual(await call(standup.init), true);
+	stage = await call(db.getStage);
+	assert.ok(stage.order.some(function (actor) { return actor.name === 'New Participant'; }));
+	assert.deepStrictEqual(stage.timeline, finished, 'Refreshing the roster keeps the last finished meeting');
+	assert.ok(!stage.order.some(function (actor) { return actor.name === 'First Demo'; }));
+
+	await call(standup.toggleDiscussionSlot, 1);
+	assert.strictEqual((await call(db.getStage)).timeline.turns.length, 4, 'Preparing the next meeting keeps the finished timeline');
+	await call(standup.start);
+	assert.strictEqual((await call(db.getStage)).timeline.turns.length, 1, 'Starting a new meeting clears old turns');
+	await Promise.all([call(standup.next), call(standup.next)]);
+	stage = await call(db.getStage);
+	assert.strictEqual(stage.current, 2);
+	assert.deepStrictEqual(stage.timeline.turns.map(function (turn) { return turn.name; }),
+		stage.order.slice(0, 3).map(function (actor) { return actor.name; }), 'Overlapping Next actions record two distinct turns');
+	await call(db.setStage, stage.current, stage.order, undefined, undefined);
+	await call(standup.next);
+	stage = await call(db.getStage);
+	assert.strictEqual(stage.current, 3);
+	assert.strictEqual(stage.timeline, null, 'A pre-upgrade meeting cannot record a turn without its start time');
+	await call(standup.stop);
+	stage = await call(db.getStage);
+	assert.deepStrictEqual(stage.timeline.turns, []);
+	assert.ok(Number.isFinite(stage.timeline.endTime), 'Stopping a pre-upgrade meeting still records its end time');
 });
 
 test('play renders demo badges, average times, and live status updates', function () {
@@ -99,10 +150,16 @@ test('play renders demo badges, average times, and live status updates', functio
 	var resizeBlobby;
 	var observedStage;
 	var stageElement = { offsetWidth: 100, clientWidth: 100 };
-	var blobbySlot = {
+	var progress = {
+		setAttribute: function (name, value) { this[name] = String(value); },
+		removeAttribute: function (name) { delete this[name]; },
 		style: {
-			setProperty: function (name, value) { this[name] = value; }
+			setProperty: function (name, value) { this[name] = String(value); }
 		}
+	};
+	var track = {
+		children: [],
+		append: function () { this.children.push.apply(this.children, arguments); }
 	};
 	var now = Date.now();
 	function FakeDate() { return new Date(now); }
@@ -123,8 +180,20 @@ test('play renders demo badges, average times, and live status updates', functio
 		document: {
 			getElementById: function (id) {
 				if (id === 'stage') { return stageElement; }
-				if (id === 'blobby') { return { parentElement: blobbySlot }; }
+				if (id === 'meeting-progress' || id === 'meeting-progress-value') { return progress; }
+				if (id === 'meeting-timeline') { return track; }
 				return null;
+			},
+			createElement: function () {
+				return {
+					style: {},
+					children: [],
+					handlers: {},
+					remove: function () { track.children.splice(track.children.indexOf(this), 1); },
+					append: function (child) { this.children.push(child); },
+					setAttribute: function (name, value) { this[name] = value; },
+					addEventListener: function (name, handler) { this.handlers[name] = handler; }
+				};
 			}
 		},
 		Date: FakeDate,
@@ -165,10 +234,10 @@ test('play renders demo badges, average times, and live status updates', functio
 	assert.strictEqual(observedStage, stageElement);
 	stageElement.clientWidth = 90;
 	resizeBlobby();
-	assert.strictEqual(blobbySlot.style['--stage-scrollbar-width'], '10px');
+	assert.strictEqual(progress.style['--stage-scrollbar-width'], '10px');
 	stageElement.clientWidth = 100;
 	resizeBlobby();
-	assert.strictEqual(blobbySlot.style['--stage-scrollbar-width'], '0px');
+	assert.strictEqual(progress.style['--stage-scrollbar-width'], '0px');
 
 	function heading(name) {
 		return elements['#stage'].content.match(/<h4>[\s\S]*?<\/h4>/g).filter(function (value) {
@@ -182,7 +251,7 @@ test('play renders demo badges, average times, and live status updates', functio
 		})[0];
 	}
 
-	var demo = { name: 'Demo Person', discussionSlot: true };
+	var demo = { name: 'Demo Person', discussionSlot: true, githubId: 123 };
 	var status = { name: 'Status Person' };
 	var stage = { current: -1, order: [{ name: 'Team Leads' }, demo, status, { name: 'Endgame' }] };
 	socketHandlers.sync({ stage: stage, time: now });
@@ -201,6 +270,8 @@ test('play renders demo badges, average times, and live status updates', functio
 
 	elements['#start'].handlers.click();
 	assert.strictEqual(elements['#blobby'].src, '/blobby/speaking.png');
+	assert.strictEqual(progress.style['--meeting-progress'], '0');
+	assert.strictEqual(progress['aria-valuetext'], '00:00 elapsed of 60:00');
 	assert.match(heading('Team Leads'), /class="codicon codicon-person-voice" aria-hidden="true"/);
 	assert.match(heading('Endgame'), /class="codicon codicon-flag" aria-hidden="true"/);
 	assert.match(heading('Demo Person'), /Demo Person<\/button> <span\b[^>]*>demo<\/span>/);
@@ -298,13 +369,86 @@ test('play renders demo badges, average times, and live status updates', functio
 
 	browser.window.goto(3);
 	assert.strictEqual(elements['#blobby'].src, '/blobby/endgame.png');
+	var serverNow = now - 17000;
+	stage.meetingStartTime = serverNow - 30 * 60 * 1000;
+	stage.timeline = { turns: [
+		{ name: 'Team Leads', startTime: stage.meetingStartTime, priorTime: 0 },
+		{ name: 'Demo Person', startTime: stage.meetingStartTime + 170000, priorTime: 0 },
+		{ name: 'Status Person', startTime: serverNow - 151000, priorTime: 0 }
+	] };
+	stage.order[0].stopTime = stage.order[0].startTime + 240000;
+	socketHandlers.sync({ stage: stage, time: serverNow });
+	assert.strictEqual(progress.style['--meeting-progress'], '0.5', 'A late join uses the server clock and meeting start');
+	assert.strictEqual(progress['aria-valuenow'], '1800');
+	assert.strictEqual(progress.title, '30:00 elapsed of 60:00');
+	assert.match(row('Team Leads'), /status-ok/, 'Completed Team Leads rows retain the live timing exemption');
+	assert.deepStrictEqual(track.children.filter(function (_, index) { return index % 2 === 0; })
+		.map(function (segment) { return segment.className; }), [
+		'meeting-segment status-ok', 'meeting-segment status-error', 'meeting-segment status-warning'
+	]);
+	var currentMarker = track.children[5];
+	assert.strictEqual(track.children[3].children[0].children[0].src, 'https://avatars.githubusercontent.com/u/123');
+	assert.strictEqual(currentMarker.tabIndex, 0);
+	assert.strictEqual(currentMarker.children[0].textContent, 'SP', 'Speakers without photos show initials');
+	assert.strictEqual(currentMarker.className, 'meeting-marker status-warning');
+	assert.match(currentMarker['aria-label'], /^Status Person.*02:31 this turn.*Nearly out of time$/);
+	now += 30000;
+	tick();
+	assert.strictEqual(track.children[5], currentMarker, 'Ticks must preserve marker focus');
+	assert.strictEqual(track.children[4].className, 'meeting-segment status-error');
+	assert.strictEqual(currentMarker.className, 'meeting-marker status-error');
+	assert.match(currentMarker['aria-label'], /03:01 this turn.*Over time$/);
+	browser.window.goto(0);
+	assert.strictEqual(progress['aria-valuenow'], '1830', 'Returning to an earlier speaker does not rewind Blobby');
+	now += 29.5 * 60 * 1000;
+	tick();
+	assert.strictEqual(progress.style['--meeting-progress'], '1');
+	assert.strictEqual(progress['aria-valuetext'], '60:00 elapsed of 60:00');
+	now += 1000;
+	tick();
+	assert.strictEqual(progress.style['--meeting-progress'], '1');
+	assert.strictEqual(progress['aria-valuenow'], '3600');
+	assert.strictEqual(progress['aria-valuetext'], '60:01 elapsed of 60:00 (over time)');
+	assert.strictEqual(parseFloat(track.children[4].style.left) + parseFloat(track.children[4].style.width), 100);
+	stage.timeline = { turns: stage.timeline.turns.concat([
+		{ name: 'Team Leads', startTime: now - 17000, priorTime: 170000 }
+	]) };
+	socketHandlers.sync({ stage: stage, time: now - 17000 });
+	assert.strictEqual(track.children.length, 8);
+	assert.strictEqual(track.children[5], currentMarker, 'Syncing a new turn keeps existing marker nodes');
 	elements['#stop'].handlers.click();
 	assert.strictEqual(elements['#blobby'].src, '/blobby/setup.png');
+	assert.strictEqual(progress.style['--meeting-progress'], '0');
+	assert.match(progress['aria-valuetext'], /Not started/);
 	assert.match(elements['#stage'].content, /onclick="toggleDiscussionSlot\(1\)">/);
 
 	socketHandlers.sync({
-		stage: { current: -1, order: [{ name: 'Team Leads' }, { name: 'Demo Person' }, { name: 'Endgame' }] },
+		stage: { current: -1, order: [{ name: 'Team Leads' }, { name: 'Demo Person' }, { name: 'Endgame' }],
+			timeline: { turns: stage.timeline.turns, startTime: stage.meetingStartTime, endTime: now - 17000 } },
 		time: now
 	});
 	assert.doesNotMatch(heading('Demo Person'), /<span\b[^>]*>demo<\/span>/);
+	assert.strictEqual(track.children.length, 8);
+	assert.strictEqual(track.children[5], currentMarker, 'Stopping keeps existing marker nodes');
+	assert.strictEqual(progress['aria-valuetext'], 'Ended at 60:01 of 60:00');
+	var archived = {
+		current: -1,
+		order: [{ name: 'Team Leads' }],
+		timeline: { startTime: now - 1000, endTime: now, turns: [
+			{ name: 'Former Participant', githubId: 456, startTime: now - 1000, priorTime: 0 }
+		] }
+	};
+	socketHandlers.sync({ stage: archived, time: now });
+	assert.strictEqual(track.children[1].children[0].children[0].src, 'https://avatars.githubusercontent.com/u/456',
+		'An archived turn keeps its photo even when the roster has changed');
+
+	socketHandlers.sync({ stage: { current: 0, order: [{ name: 'Team Leads' }] }, time: now });
+	assert.strictEqual(track.children.length, 0, 'A different meeting removes old markers');
+	assert.strictEqual(progress['aria-valuenow'], undefined, 'A meeting started before the upgrade must not show a fabricated time');
+	var legacyTimeline = { turns: [{ name: 'Team Leads', startTime: now - 1000, priorTime: 0 }] };
+	socketHandlers.sync({ stage: { current: 0, order: [{ name: 'Team Leads' }], timeline: legacyTimeline }, time: now });
+	assert.strictEqual(track.children.length, 0, 'Partial legacy data must not expose unlabeled, focusable markers');
+	legacyTimeline.endTime = now;
+	socketHandlers.sync({ stage: { current: -1, order: [{ name: 'Team Leads' }], timeline: legacyTimeline }, time: now });
+	assert.strictEqual(progress['aria-valuetext'], 'Ended. Duration unavailable.');
 });

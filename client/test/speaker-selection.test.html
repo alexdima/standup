@@ -14,7 +14,10 @@
 			<button id="previous" type="button">Previous</button>
 			<button id="next" type="button">Next</button>
 			<button id="stop" type="button">Stop</button>
-			<span class="blobby"><img id="blobby" src="../blobby/setup.png" width="28" height="28" alt=""></span>
+			<div class="meeting-progress" id="meeting-progress">
+				<div class="meeting-timeline" id="meeting-timeline"></div>
+				<span class="blobby" id="meeting-progress-value"><img id="blobby" src="../blobby/setup.png" width="28" height="28" alt=""></span>
+			</div>
 		</div>
 		<div id="stage" role="list" aria-label="Speakers"></div>
 	</main>
@@ -192,6 +195,77 @@
 						assert(statsRect.right <= rowRect.right + 0.5, width + ': timing must stay within the row');
 					});
 				});
+				panel.style.width = '';
+				var now = Date.now();
+				var start = now - 1000;
+				var overlapStage = {
+					current: 1,
+					order: [{ name: 'Alice Adams', startTime: start }, { name: 'Ben Brooks', startTime: start }],
+					meetingStartTime: start,
+					timeline: { turns: [
+						{ name: 'Alice Adams', startTime: start, priorTime: 0 },
+						{ name: 'Ben Brooks', startTime: start, priorTime: 0 }
+					] }
+				};
+				socketHandlers.sync({ stage: overlapStage, time: now });
+				var markers = document.querySelectorAll('.meeting-marker');
+				markers[1].dispatchEvent(new MouseEvent('mouseenter'));
+				var group = markers[1].querySelector('.meeting-marker-overlap');
+				assert(group && group.textContent === 'AABB', 'Hovering a coincident marker must reveal both avatars');
+				assert(group.getBoundingClientRect().top >= document.getElementById('blobby').getBoundingClientRect().bottom,
+					'A preview over Blobby must move clear of the sprite');
+				markers[1].focus();
+				assert(Number(getComputedStyle(markers[1]).zIndex) > 2 &&
+					Number(getComputedStyle(document.getElementById('meeting-progress-value')).zIndex) > Number(getComputedStyle(markers[1]).zIndex),
+					'Keyboard previews must stack above hover, but below Blobby');
+				markers[1].dispatchEvent(new MouseEvent('mouseleave'));
+				var avatarBounds = markers[1].firstElementChild.getBoundingClientRect();
+				assert(avatarBounds.height > 0 && avatarBounds.top >= document.getElementById('blobby').getBoundingClientRect().bottom,
+					'A focused avatar must stay clear of Blobby when its hover group is dismissed');
+				markers[1].blur();
+				assert(!group.isConnected && markers[0].tabIndex === 0 && markers[1].tabIndex === 0,
+					'Leaving the group restores separate keyboard targets');
+				if (matchMedia('(forced-colors: active)').matches) {
+					assert(getComputedStyle(markers[1], '::before').backgroundColor !== getComputedStyle(panel).backgroundColor,
+						'Forced-colors dots must remain visible against the panel');
+					var normalDot = getComputedStyle(markers[1], '::before').content;
+					markers[1].classList.replace('status-ok', 'status-warning');
+					var warningDot = getComputedStyle(markers[1], '::before').content;
+					markers[1].classList.replace('status-warning', 'status-error');
+					var overtimeDot = getComputedStyle(markers[1], '::before').content;
+					markers[1].classList.replace('status-error', 'status-ok');
+					assert(new Set([normalDot, warningDot, overtimeDot]).size === 3,
+						'Forced-colors dots must distinguish all three timing statuses');
+				}
+				markers[1].style.left = '8px';
+				markers[1].dispatchEvent(new MouseEvent('mouseenter'));
+				group = markers[1].querySelector('.meeting-marker-overlap');
+				assert(group && group.textContent === 'AABB', 'Partially overlapping dots must also reveal both avatars');
+				markers[1].dispatchEvent(new MouseEvent('mouseleave'));
+				markers[1].style.left = '';
+				panel.style.width = '288px';
+				markers[1].dispatchEvent(new MouseEvent('mouseenter'));
+				for (var i = 0; i < 10; i++) {
+					var name = 'Extra Speaker ' + i;
+					overlapStage.order.push({ name: name, startTime: start });
+					overlapStage.timeline.turns.push({ name: name, startTime: start, priorTime: 0 });
+				}
+				socketHandlers.sync({ stage: overlapStage, time: now });
+				group = markers[1].querySelector('.meeting-marker-overlap');
+				assert(group && group.children.length === 12 && group.firstChild.textContent === 'AA',
+					'A new turn must refresh the existing hover preview without moving the pointer');
+				var panelBounds = panel.getBoundingClientRect();
+				assert(Array.from(group.children).every(function (avatar) {
+					var bounds = avatar.getBoundingClientRect();
+					avatar.style.pointerEvents = 'auto';
+					var paintedOnTop = avatar.contains(document.elementFromPoint(
+						bounds.left + bounds.width / 2, bounds.top + bounds.height / 2));
+					avatar.style.pointerEvents = '';
+					return paintedOnTop && bounds.top >= panelBounds.top && bounds.bottom <= panelBounds.bottom &&
+						bounds.left >= panelBounds.left && bounds.right <= panelBounds.right;
+				}), 'Every wrapped avatar must remain visible within the narrow panel');
+				markers[1].dispatchEvent(new MouseEvent('mouseleave'));
+				panel.style.width = '';
 				return targets.length;
 			});
 

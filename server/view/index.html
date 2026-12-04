@@ -152,7 +152,14 @@
           </button>
         </div>
       </div>
-      <span class="blobby"><img id="blobby" src="/blobby/setup.png" width="28" height="28" alt=""></span>
+      <div class="meeting-progress" id="meeting-progress" title="Not started. 60 minutes planned.">
+        <div class="meeting-timeline" id="meeting-timeline" role="group" aria-label="Speaker timeline"></div>
+        <span class="blobby" id="meeting-progress-value" role="progressbar" aria-label="Standup progress"
+          aria-valuemin="0" aria-valuemax="3600" aria-valuenow="0" aria-valuetext="Not started. 60 minutes planned.">
+          <img id="blobby" src="/blobby/setup.png" width="28" height="28" alt="">
+        </span>
+      </div>
+      <span class="meeting-finish codicon codicon-flag" role="img" aria-label="Finish line"></span>
     </div>
     <div id="stage" class="monaco-list" role="list" aria-label="Speakers"></div>
   </main>

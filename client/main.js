@@ -9,6 +9,11 @@ define([
 	var stage;
 	var stats;
 	var serverTimeOffset = 0;
+	var meetingDurationSeconds = 60 * 60;
+	var timelineItems = [];
+	var hoveredMarker;
+	var hoveredItems = [];
+	var focusedMarker;
 
 	$(function () {
 		if (!window.ResizeObserver) {
@@ -16,10 +21,11 @@ define([
 			return;
 		}
 		var stageElement = document.getElementById('stage');
-		var blobbySlot = document.getElementById('blobby').parentElement;
+		var progress = document.getElementById('meeting-progress');
 		new window.ResizeObserver(function () {
 			var scrollbarWidth = stageElement.offsetWidth - stageElement.clientWidth;
-			blobbySlot.style.setProperty('--stage-scrollbar-width', scrollbarWidth + 'px');
+			progress.style.setProperty('--stage-scrollbar-width', scrollbarWidth + 'px');
+			refreshAvatarPreviews();
 		}).observe(stageElement);
 	});
 
@@ -33,6 +39,10 @@ define([
 	});
 
 	setInterval(function () {
+		if (stage && stage.current >= 0) {
+			updateMeetingProgress(stage);
+			updateTimeline(stage);
+		}
 		if (stage && stage.order[stage.current]) {
 			var timing = speakerTiming(stage.order[stage.current]);
 			$('#stage .list-row.active').toggleClass('over-time', timing.overTime);
@@ -40,6 +50,220 @@ define([
 			updateBlobby(stage.order[stage.current], timing);
 		}
 	}, 1000);
+
+	function updateMeetingProgress(stage) {
+		var progress = document.getElementById('meeting-progress');
+		var valueElement = document.getElementById('meeting-progress-value');
+		var elapsed = 0;
+		var label = 'Not started. 60 minutes planned.';
+		var ended = stage.timeline && Number.isFinite(stage.timeline.endTime);
+		if (stage.current >= 0) {
+			if (Number.isFinite(stage.meetingStartTime)) {
+				elapsed = Math.max(0, Math.floor((Date.now() - serverTimeOffset - stage.meetingStartTime) / 1000));
+				label = toMMSS(elapsed) + ' elapsed of 60:00';
+				if (elapsed > meetingDurationSeconds) {
+					label += ' (over time)';
+				}
+			} else {
+				elapsed = null;
+				label = 'Meeting start time unavailable.';
+			}
+		} else if (ended) {
+			if (Number.isFinite(stage.timeline.startTime)) {
+				elapsed = Math.max(0, Math.floor((stage.timeline.endTime - stage.timeline.startTime) / 1000));
+				label = 'Ended at ' + toMMSS(elapsed) + ' of 60:00';
+			} else {
+				elapsed = null;
+				label = 'Ended. Duration unavailable.';
+			}
+		}
+		var value = elapsed === null ? 0 : Math.min(elapsed, meetingDurationSeconds);
+		progress.style.setProperty('--meeting-progress', stage.current >= 0 ? value / meetingDurationSeconds : 0);
+		if (elapsed === null) {
+			valueElement.removeAttribute('aria-valuenow');
+		} else {
+			valueElement.setAttribute('aria-valuenow', value);
+		}
+		valueElement.setAttribute('aria-valuetext', label);
+		progress.title = label;
+	}
+
+	function renderTimeline(stage) {
+		var turns = stage.timeline && Number.isFinite(timelineStart(stage)) ? stage.timeline.turns : [];
+		var shared = 0;
+		while (shared < turns.length && shared < timelineItems.length) {
+			var previous = timelineItems[shared].turn;
+			var current = turns[shared];
+			if (previous.name !== current.name || previous.githubId !== current.githubId ||
+				previous.startTime !== current.startTime || previous.priorTime !== current.priorTime) {
+				break;
+			}
+			shared++;
+		}
+		while (timelineItems.length > shared) {
+			var removed = timelineItems.pop();
+			if (removed.marker === hoveredMarker) { clearAvatarPreview(); }
+			if (removed.marker === focusedMarker) { focusedMarker = null; }
+			removed.segment.remove();
+			removed.marker.remove();
+		}
+		if (turns.length > shared) {
+			var track = document.getElementById('meeting-timeline');
+			var speakers = new Map(stage.order.map(function (actor) { return [actor.name, actor]; }));
+			turns.slice(shared).forEach(function (turn) {
+				var segment = document.createElement('span');
+				segment.setAttribute('aria-hidden', 'true');
+				var marker = document.createElement('span');
+				marker.className = 'meeting-marker';
+				marker.tabIndex = 0;
+				marker.title = '';
+				marker.setAttribute('role', 'img');
+				var speaker = speakers.get(turn.name);
+				var githubId = turn.githubId === undefined && speaker ? speaker.githubId : turn.githubId;
+				marker.append(createMarkerAvatar(turn.name, githubId));
+				marker.addEventListener('mouseenter', function () {
+					clearAvatarPreview();
+					hoveredMarker = marker;
+					refreshAvatarPreviews();
+				});
+				marker.addEventListener('mouseleave', function () {
+					if (marker === hoveredMarker) {
+						clearAvatarPreview();
+						refreshAvatarPreviews();
+					}
+				});
+				marker.addEventListener('focus', function () {
+					focusedMarker = marker;
+					refreshAvatarPreviews();
+				});
+				marker.addEventListener('blur', function () { focusedMarker = null; });
+				track.append(segment, marker);
+				timelineItems.push({ turn: turn, segment: segment, marker: marker, githubId: githubId });
+			});
+		}
+		updateTimeline(stage);
+	}
+
+	function createMarkerAvatar(name, githubId) {
+		var avatar = document.createElement('span');
+		avatar.className = 'meeting-marker-avatar';
+		avatar.setAttribute('aria-hidden', 'true');
+		avatar.textContent = name.trim().split(/\s+/).slice(0, 2).map(function (part) {
+			return Array.from(part)[0] || '';
+		}).join('').toUpperCase();
+		if (githubId) {
+			var photo = document.createElement('img');
+			photo.alt = '';
+			photo.addEventListener('error', function () { photo.remove(); });
+			photo.src = githubAvatarUrl(githubId);
+			avatar.append(photo);
+		}
+		return avatar;
+	}
+
+	function clearAvatarPreview() {
+		if (!hoveredMarker) { return; }
+		var group = hoveredMarker.querySelector('.meeting-marker-overlap');
+		if (group) { group.remove(); }
+		hoveredMarker = null;
+		hoveredItems = [];
+	}
+
+	function refreshAvatarPreviews() {
+		refreshHoveredAvatarPreview();
+		if (focusedMarker && focusedMarker !== hoveredMarker && focusedMarker.matches(':focus-visible')) {
+			positionAvatarPreview(focusedMarker, focusedMarker.lastElementChild);
+		}
+	}
+
+	function refreshHoveredAvatarPreview() {
+		var marker = hoveredMarker;
+		if (!marker) { return; }
+		var hit = marker.getBoundingClientRect();
+		var overlaps = timelineItems.filter(function (item) {
+			var bounds = item.marker.getBoundingClientRect();
+			return bounds.left < hit.right && bounds.right > hit.left;
+		});
+		var group = marker.querySelector('.meeting-marker-overlap');
+		if (overlaps.length < 2) {
+			if (group) { group.remove(); }
+			hoveredItems = [];
+			positionAvatarPreview(marker, marker.lastElementChild);
+			return;
+		}
+		if (!group) {
+			group = document.createElement('span');
+			group.className = 'meeting-marker-overlap';
+			group.setAttribute('aria-hidden', 'true');
+			marker.prepend(group);
+		}
+		if (overlaps.length !== hoveredItems.length || overlaps.some(function (item, index) {
+			return item !== hoveredItems[index];
+		})) {
+			group.replaceChildren.apply(group, overlaps.map(function (item) {
+				return createMarkerAvatar(item.turn.name, item.githubId);
+			}));
+			hoveredItems = overlaps;
+		}
+		positionAvatarPreview(marker, group);
+	}
+
+	function positionAvatarPreview(marker, preview) {
+		var hit = marker.getBoundingClientRect();
+		var panel = marker.closest('.panel').getBoundingClientRect();
+		preview.style.maxWidth = (panel.width - 8) + 'px';
+		var width = preview.offsetWidth;
+		var height = preview.offsetHeight;
+		var left = (hit.left + hit.right - width) / 2;
+		var shift = Math.max(panel.left + 4 - left, Math.min(0, panel.right - 4 - left - width));
+		preview.style.marginLeft = shift + 'px';
+		var bottom = hit.top - 3;
+		var sprite = document.getElementById('blobby').getBoundingClientRect();
+		var coversSprite = left + shift < sprite.right && left + shift + width > sprite.left &&
+			bottom > sprite.top && bottom - height < sprite.bottom;
+		preview.classList.toggle('below', bottom - height < panel.top || coversSprite);
+	}
+
+	function timelineStart(stage) {
+		return Number.isFinite(stage.timeline.startTime) ? stage.timeline.startTime : stage.meetingStartTime;
+	}
+
+	function updateTimeline(stage) {
+		if (!timelineItems.length) { return; }
+		var timeline = stage.timeline;
+		var start = timelineStart(stage);
+		var end = Number.isFinite(timeline.endTime) ? timeline.endTime : Date.now() - serverTimeOffset;
+		var scale = Math.max(meetingDurationSeconds * 1000, end - start);
+		timelineItems.forEach(function (item, index) {
+			var turn = item.turn;
+			var next = timelineItems[index + 1];
+			var duration = Math.max(0, (next ? next.turn.startTime : end) - turn.startTime);
+			var seconds = Math.floor((duration + turn.priorTime) / 1000);
+			var status = actorStatus(turn.name, seconds);
+			var position = (turn.startTime - start) / scale * 100 + '%';
+			var width = duration / scale * 100 + '%';
+			if (item.status !== status) {
+				item.segment.className = 'meeting-segment status-' + status;
+				item.marker.className = 'meeting-marker status-' + status;
+				item.status = status;
+			}
+			if (item.position !== position) {
+				item.segment.style.left = item.marker.style.left = position;
+				item.position = position;
+			}
+			if (item.width !== width) {
+				item.segment.style.width = width;
+				item.width = width;
+			}
+			var label = turn.name + ' · ' + toMMSS((turn.startTime - start) / 1000) + ' into meeting · ' +
+				toMMSS(duration / 1000) + ' this turn · ' + statusLabel(status);
+			if (item.label !== label) {
+				item.label = label;
+				item.marker.setAttribute('aria-label', label);
+			}
+		});
+		refreshAvatarPreviews();
+	}
 
 	function updateBlobby(actor, timing) {
 		var pose = !actor ? 'setup'
@@ -70,6 +294,8 @@ define([
 		var currentSpeaker = stage.order[stage.current];
 		var timing = currentSpeaker && speakerTiming(currentSpeaker);
 		updateBlobby(currentSpeaker, timing);
+		updateMeetingProgress(stage);
+		renderTimeline(stage);
 
 		// Buttons
 		$('#start').prop('disabled', standupRunning);
@@ -90,7 +316,7 @@ define([
 			var label = '<span class="speaker-label" title="' + name + '">' + name + '</span>';
 
 			if (actor.githubId) {
-				avatar = '<img class="avatar" alt="" src="https://avatars.githubusercontent.com/u/' + actor.githubId + '" />';
+				avatar = '<img class="avatar" alt="" src="' + githubAvatarUrl(actor.githubId) + '" />';
 			}
 			if (standupRunning && index !== stage.current) {
 				return '<h4>' + avatar + stageIcon + '<button type="button" class="speaker-name" title="' + name + '">' + name + '</button>' + demoTag + '</h4>';
@@ -139,7 +365,7 @@ define([
 				return [
 					'<div class="' + rowClass + ' spoken" role="listitem"' + rowAction + '>',
 					renderSpeaker(index, actor),
-					'<span class="stats">' + averageLabel + '<span class="status">' + statusIcon(speakerStatus(spoken)) + '<span class="badge">' + toMMSS(spoken) + '</span></span></span>',
+					'<span class="stats">' + averageLabel + '<span class="status">' + statusIcon(actorStatus(actor.name, spoken)) + '<span class="badge">' + toMMSS(spoken) + '</span></span></span>',
 					'</div>'
 				].join('\n');
 			}
@@ -155,6 +381,8 @@ define([
 	// Actions
 	$('#start').on('click', function () {
 		stage.current = 0;
+		stage.meetingStartTime = Date.now() - serverTimeOffset;
+		stage.timeline = null;
 		render(stage);
 		socket.emit('start');
 	});
@@ -181,8 +409,20 @@ define([
 	});
 
 	// Helper
+	function githubAvatarUrl(id) {
+		return 'https://avatars.githubusercontent.com/u/' + encodeURIComponent(id);
+	}
+
 	function speakerStatus(seconds) {
 		return seconds > 180 ? 'error' : seconds > 150 ? 'warning' : 'ok';
+	}
+
+	function actorStatus(name, seconds) {
+		return speakerStatus(name.indexOf('Team Lead') >= 0 ? 0 : seconds);
+	}
+
+	function statusLabel(status) {
+		return status === 'error' ? 'Over time' : status === 'warning' ? 'Nearly out of time' : 'On time';
 	}
 
 	function statusIcon(status) {
@@ -197,8 +437,7 @@ define([
 	function speakerTiming(actor) {
 		var seconds = Math.max(0, Math.floor((Date.now() - actor.startTime - serverTimeOffset) / 1000));
 		seconds = isNaN(seconds) ? 0 : seconds;
-		var isTeamLead = actor.name.indexOf('Team Lead') >= 0;
-		var status = speakerStatus(isTeamLead ? 0 : seconds);
+		var status = actorStatus(actor.name, seconds);
 		return {
 			overTime: status === 'error',
 			nearTime: status === 'warning',
